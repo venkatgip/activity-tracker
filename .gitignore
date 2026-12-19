@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.next/
+.turbo/
+coverage/
+*.tsbuildinfo
+.env
+.env.local
+.env.*.local
+# Prisma client is generated: run `pnpm db:generate`
+apps/api/src/generated/
+.DS_Store
+
+next-env.d.ts

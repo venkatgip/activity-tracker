@@ -1,0 +1,299 @@
+// apps/api/prisma/schema.prisma
+// Activity Tracker - MVP schema (PostgreSQL, Prisma 7)
+// Phase 2 addition (not included yet): ProjectSnapshot for health trends
+// Phase 3 additions (not included yet): Dependency, Risk
+//
+// Prisma 7 notes:
+//  - The database URL lives in prisma.config.ts, not here.
+//  - A driver adapter (@prisma/adapter-pg) is passed to PrismaClient at runtime.
+//  - moduleFormat must match the API project: "esm" for a Nest project with
+//    "type": "module" in package.json, otherwise "cjs".
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------- Enums ----------
+
+enum UserRole {
+  ADMIN
+  MANAGER
+  MEMBER
+  VIEWER
+}
+
+enum TeamRole {
+  LEAD
+  MEMBER
+}
+
+enum ProjectStatus {
+  PLANNING
+  ACTIVE
+  ON_HOLD
+  COMPLETED
+  CANCELLED
+}
+
+enum Health {
+  GREEN
+  AMBER
+  RED
+  GREY // not enough data yet
+}
+
+enum ActivityStatus {
+  NOT_STARTED
+  IN_PROGRESS
+  BLOCKED
+  IN_REVIEW
+  DONE
+  ON_HOLD
+  CANCELLED
+}
+
+enum Priority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+enum NotificationType {
+  ASSIGNED
+  STATUS_CHANGED
+  BLOCKED
+  DUE_SOON
+  OVERDUE
+  STALE
+  MENTION
+  DAILY_DIGEST
+}
+
+// ---------- Identity ----------
+
+model User {
+  id        String   @id @default(cuid())
+  googleId  String?  @unique // null until the person first signs in with Google
+  email     String   @unique
+  name      String
+  avatarUrl String?
+  role      UserRole @default(MEMBER)
+  isActive  Boolean  @default(true)
+  timezone  String   @default("Asia/Kolkata")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  teamMemberships   TeamMember[]
+  ownedProjects     Project[]          @relation("ProjectOwner")
+  assignedActivity  Activity[]         @relation("Assignee")
+  createdActivity   Activity[]         @relation("Creator")
+  updates           ActivityUpdate[]
+  comments          Comment[]
+  notifications     Notification[]
+  pushSubscriptions PushSubscription[]
+  auditLogs         AuditLog[]
+
+  @@index([isActive])
+}
+
+model Team {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  members  TeamMember[]
+  projects Project[]
+}
+
+model TeamMember {
+  teamId   String
+  userId   String
+  role     TeamRole @default(MEMBER)
+  joinedAt DateTime @default(now())
+
+  team Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([teamId, userId])
+  @@index([userId])
+}
+
+// ---------- Work ----------
+
+model Project {
+  id           String        @id @default(cuid())
+  name         String
+  description  String?
+  status       ProjectStatus @default(PLANNING)
+  teamId       String
+  ownerId      String
+  startDate    DateTime?
+  targetDate   DateTime?
+
+  // Cached rollups, recalculated by HealthService (on change + nightly job)
+  health       Health        @default(GREY)
+  healthReason String?
+  progressPct  Int           @default(0)
+  healthAt     DateTime?
+
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+  archivedAt   DateTime?
+
+  team       Team        @relation(fields: [teamId], references: [id])
+  owner      User        @relation("ProjectOwner", fields: [ownerId], references: [id])
+  milestones Milestone[]
+  activities Activity[]
+
+  @@index([teamId, status])
+  @@index([ownerId])
+  @@index([status, health]) // dashboard: active projects ordered by health
+}
+
+model Milestone {
+  id        String    @id @default(cuid())
+  projectId String
+  name      String
+  dueDate   DateTime
+  doneAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  project    Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  activities Activity[]
+
+  @@index([projectId, dueDate])
+}
+
+model Activity {
+  id             String         @id @default(cuid())
+  projectId      String
+  milestoneId    String?
+  title          String
+  description    String?
+  status         ActivityStatus @default(NOT_STARTED)
+  priority       Priority       @default(MEDIUM)
+  assigneeId     String
+  createdById    String
+  dueDate        DateTime?
+  estimatedHours Decimal?       @db.Decimal(6, 2)
+  loggedHours    Decimal        @default(0) @db.Decimal(6, 2)
+  blockedReason  String?
+  boardPosition  Float          @default(0) // fractional ordering for drag & drop
+
+  startedAt      DateTime?
+  completedAt    DateTime?
+  lastUpdateAt   DateTime       @default(now()) // drives stale detection
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  project   Project          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  milestone Milestone?       @relation(fields: [milestoneId], references: [id], onDelete: SetNull)
+  assignee  User             @relation("Assignee", fields: [assigneeId], references: [id])
+  createdBy User             @relation("Creator", fields: [createdById], references: [id])
+  updates   ActivityUpdate[]
+  comments  Comment[]
+
+  @@index([projectId, status])
+  @@index([assigneeId, status])
+  @@index([status, dueDate]) // overdue and due-soon scans
+  @@index([status, lastUpdateAt]) // stale detection
+}
+
+// Append-only status history. Never edited, only inserted.
+model ActivityUpdate {
+  id          String          @id @default(cuid())
+  activityId  String
+  authorId    String
+  fromStatus  ActivityStatus?
+  toStatus    ActivityStatus
+  note        String?
+  hoursLogged Decimal?        @db.Decimal(5, 2)
+  createdAt   DateTime        @default(now())
+
+  activity Activity @relation(fields: [activityId], references: [id], onDelete: Cascade)
+  author   User     @relation(fields: [authorId], references: [id])
+
+  @@index([activityId, createdAt])
+  @@index([authorId, createdAt])
+}
+
+model Comment {
+  id         String   @id @default(cuid())
+  activityId String
+  authorId   String
+  body       String
+  createdAt  DateTime @default(now())
+
+  activity Activity @relation(fields: [activityId], references: [id], onDelete: Cascade)
+  author   User     @relation(fields: [authorId], references: [id])
+
+  @@index([activityId, createdAt])
+}
+
+// ---------- Notifications & audit ----------
+
+model Notification {
+  id        String           @id @default(cuid())
+  userId    String
+  type      NotificationType
+  title     String
+  body      String?
+  link      String?
+  payload   Json?
+  dedupeKey String? // e.g. "STALE:<activityId>:2026-12-12"; blocks repeat alerts
+  readAt    DateTime?
+  createdAt DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, dedupeKey])
+  @@index([userId, readAt, createdAt])
+}
+
+model PushSubscription {
+  id        String   @id @default(cuid())
+  userId    String
+  endpoint  String   @unique
+  p256dh    String
+  auth      String
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// One row for everything a person does: sign-ins, creates, edits, status changes, comments, exports.
+// Written by AuditService. Never edited by the app; the Admin > Activity log page only reads it.
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  actorName  String? // snapshot, so the entry still reads correctly if the person is renamed
+  actorEmail String?
+  entity     String // "Activity" | "Project" | "Team" | "User" | "Milestone" | "Comment" | "Session" | "Report"
+  entityId   String
+  action     String // "CREATE" | "UPDATE" | "STATUS" | "COMMENT" | "ARCHIVE" | "DELETE" | "LOGIN" | "LOGOUT" | "EXPORT" ...
+  summary    String? // one readable sentence, e.g. Ravi moved "Build API" from In progress to In review
+  projectId  String? // set when the event belongs to a project, so the log can be filtered by project
+  diff       Json? // for edits: { field: [oldValue, newValue] }
+  ip         String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([entity, entityId])
+  @@index([createdAt])
+  @@index([actorId, createdAt])
+  @@index([projectId, createdAt])
+}

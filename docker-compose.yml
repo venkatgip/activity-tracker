@@ -1,0 +1,28 @@
+# Development database for the Activity Tracker.
+# Save as docker-compose.yml in the project root, then run:  docker compose up -d db
+# Development credentials only. Never reuse them in production.
+
+services:
+  db:
+    image: postgres:17-alpine
+    container_name: activity-tracker-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tracker
+      POSTGRES_PASSWORD: tracker_dev_password
+      POSTGRES_DB: activity_tracker
+    ports:
+      - "127.0.0.1:5432:5432"   # reachable from your machine only
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tracker -d activity_tracker"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:
+
+# DATABASE_URL for apps/api/.env:
+#   postgresql://tracker:tracker_dev_password@localhost:5432/activity_tracker
